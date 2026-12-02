@@ -47,9 +47,10 @@ static uint8_t BSCLinearToMuLaw(int16_t sample) {
 
 @implementation BSCAudioCapture
 
+// Opt-in: the RTSP server has no authentication, so anyone who can reach the
+// phone could listen. Turn it on with `camera-mode set AudioEnabled 1`.
 + (BOOL)isEnabledInState:(NSDictionary *)state {
-	id value = state[@"AudioEnabled"];
-	return value ? [value boolValue] : YES;
+	return [state[@"AudioEnabled"] boolValue];
 }
 
 + (void)configureSharedAudioSession {

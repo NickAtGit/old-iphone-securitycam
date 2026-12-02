@@ -2,9 +2,9 @@
 
 ## 0.4.0
 
-- Adds sound. The RTSP stream gets a second track (`trackID=1`): the microphone (the rear one, next to the camera, where the phone has one) as G.711 mu-law, 8 kHz mono, 20 ms packets. PCMU plays in WebRTC as it is, so Home Assistant's live view needs no transcoding; Scrypted transcodes it for HomeKit.
+- Adds optional sound, off by default: `camera-mode set AudioEnabled 1` turns it on (then restart camera mode). The RTSP server has no authentication, so anyone who can reach the phone on the network can listen; enable it only on a network you trust. With it on, the RTSP stream gets a second track (`trackID=1`): the microphone (the rear one, next to the camera, where the phone has one) as G.711 mu-law, 8 kHz mono, 20 ms packets. PCMU plays in WebRTC as it is, so Home Assistant's live view needs no transcoding; Scrypted transcodes it for HomeKit.
 - The microphone asks for permission once on the phone. Video never waits for audio: a denied or failed microphone leaves a video-only stream.
-- `camera-mode set AudioEnabled 0` turns it off and drops the track from the SDP.
+- With `AudioEnabled` off the SDP has no audio track and the microphone is never opened.
 - `/status` reports `audio` (permission, running, packets, `levelDb`, input, lastEvent).
 - The RTSP server now honours the client's interleaved channels and handles requests pipelined in one packet.
 
