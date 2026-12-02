@@ -1,4 +1,5 @@
 #import "BSCRTSPServer.h"
+#import "BSCVideoEncoder.h"
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
@@ -8,12 +9,22 @@
 #import <sys/time.h>
 #import <unistd.h>
 
+// Media and RTSP responses for a client are written on its own serial sendQueue,
+// never on the encoder's callback thread: a client that stops reading must not be
+// able to stall video encoding. The fd is only closed on sendQueue, after every
+// queued write, so a recycled fd number can never receive stray bytes.
+static BOOL BSCWriteAll(int fd, const void *bytes, size_t length);
+static const NSUInteger kBSCMaxPendingBytes = 1024 * 1024;
+
 @interface BSCRTSPClient : NSObject
-@property (nonatomic, assign) int fd;
-@property (nonatomic, assign) BOOL playing;
+@property (atomic, assign) int fd;
+@property (atomic, assign) BOOL playing;
+@property (atomic, assign) BOOL closing;
 @property (nonatomic, assign) uint16_t sequence;
 @property (nonatomic, assign) uint32_t ssrc;
 @property (nonatomic, copy) NSString *session;
+@property (nonatomic, strong) dispatch_queue_t sendQueue;
+@property (nonatomic, assign) NSUInteger pendingBytes;
 @end
 
 @implementation BSCRTSPClient
@@ -27,7 +38,10 @@
 @property (nonatomic, strong) NSMutableArray<BSCRTSPClient *> *clients;
 @property (nonatomic, strong) NSData *sps;
 @property (nonatomic, strong) NSData *pps;
-@property (nonatomic, assign) uint32_t fallbackTimestamp;
+@property (nonatomic, assign) CMTime basePTS;
+@property (nonatomic, assign) BOOL hasBasePTS;
+@property (nonatomic, assign) uint32_t timestampOffset;
+@property (nonatomic, assign) uint32_t lastTimestamp;
 @end
 
 @implementation BSCRTSPServer
@@ -126,13 +140,69 @@ static void BSCConfigureClientSocket(int fd) {
 	}
 	@synchronized (self.clients) {
 		for (BSCRTSPClient *client in self.clients) {
-			if (client.fd >= 0) {
-				close(client.fd);
-				client.fd = -1;
-			}
+			[self closeClient:client reason:nil];
 		}
 		[self.clients removeAllObjects];
 	}
+}
+
+// Stops media to the client and unblocks its reader; the fd itself is closed on
+// the client's sendQueue once queued writes (which now fail fast) have drained.
+- (void)closeClient:(BSCRTSPClient *)client reason:(nullable NSString *)reason {
+	@synchronized (client) {
+		client.playing = NO;
+		if (client.closing) {
+			return;
+		}
+		client.closing = YES;
+	}
+	if (reason.length) {
+		NSLog(@"[SecurityCam] dropping RTSP client: %@", reason);
+		[BSCVideoEncoder recordEvent:[NSString stringWithFormat:@"rtsp client dropped: %@", reason]];
+	}
+	int fd = client.fd;
+	if (fd >= 0) {
+		shutdown(fd, SHUT_RDWR);
+	}
+	dispatch_async(client.sendQueue, ^{
+		if (client.fd >= 0) {
+			close(client.fd);
+			client.fd = -1;
+		}
+	});
+}
+
+// Queues bytes for the client without blocking the caller.
+- (void)enqueueData:(NSData *)data client:(BSCRTSPClient *)client {
+	NSUInteger length = data.length;
+	BOOL overflow = NO;
+	@synchronized (client) {
+		if (client.closing) {
+			return;
+		}
+		if (client.pendingBytes + length > kBSCMaxPendingBytes) {
+			overflow = YES;
+		} else {
+			client.pendingBytes += length;
+		}
+	}
+	if (overflow) {
+		[self closeClient:client reason:[NSString stringWithFormat:@"send backlog over %lu bytes", (unsigned long)kBSCMaxPendingBytes]];
+		return;
+	}
+	dispatch_async(client.sendQueue, ^{
+		BOOL ok = NO;
+		int fd = client.fd;
+		if (fd >= 0 && !client.closing) {
+			ok = BSCWriteAll(fd, data.bytes, data.length);
+		}
+		@synchronized (client) {
+			client.pendingBytes -= length;
+		}
+		if (!ok && !client.closing) {
+			[self closeClient:client reason:@"send failed or timed out"];
+		}
+	});
 }
 
 - (void)acceptLoop {
@@ -144,6 +214,7 @@ static void BSCConfigureClientSocket(int fd) {
 		BSCConfigureClientSocket(fd);
 		BSCRTSPClient *client = [BSCRTSPClient new];
 		client.fd = fd;
+		client.sendQueue = dispatch_queue_create("com.github.bryce.securitycam.rtsp-client", DISPATCH_QUEUE_SERIAL);
 		client.session = [NSString stringWithFormat:@"%u", arc4random()];
 		client.sequence = (uint16_t)(arc4random() & 0xffff);
 		client.ssrc = arc4random();
@@ -177,11 +248,7 @@ static void BSCConfigureClientSocket(int fd) {
 				break;
 			}
 		}
-		client.playing = NO;
-		if (client.fd >= 0) {
-			close(client.fd);
-			client.fd = -1;
-		}
+		[self closeClient:client reason:nil];
 		@synchronized (self.clients) {
 			[self.clients removeObject:client];
 		}
@@ -195,32 +262,36 @@ static void BSCConfigureClientSocket(int fd) {
 	NSString *cseq = [self header:@"CSeq" lines:lines] ?: @"1";
 
 	if ([method isEqualToString:@"OPTIONS"]) {
-		return [self writeString:[NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n", cseq] fd:client.fd];
+		return [self writeString:[NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n", cseq] client:client];
 	}
 	if ([method isEqualToString:@"DESCRIBE"]) {
 		NSString *sdp = [self sdp];
 		NSString *response = [NSString stringWithFormat:
 							  @"RTSP/1.0 200 OK\r\nCSeq: %@\r\nContent-Type: application/sdp\r\nContent-Length: %lu\r\n\r\n%@",
 							  cseq, (unsigned long)[sdp dataUsingEncoding:NSUTF8StringEncoding].length, sdp];
-		return [self writeString:response fd:client.fd];
+		return [self writeString:response client:client];
 	}
 	if ([method isEqualToString:@"SETUP"]) {
 		NSString *response = [NSString stringWithFormat:
 							  @"RTSP/1.0 200 OK\r\nCSeq: %@\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=%08x\r\nSession: %@\r\n\r\n",
 							  cseq, client.ssrc, client.session];
-		return [self writeString:response fd:client.fd];
+		return [self writeString:response client:client];
 	}
 	if ([method isEqualToString:@"PLAY"]) {
-		client.playing = YES;
 		NSString *response = [NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nSession: %@\r\nRTP-Info: url=rtsp://%@:%u/live/trackID=0\r\n\r\n", cseq, client.session, BSCLocalWiFiAddress(), self.port];
-		return [self writeString:response fd:client.fd];
+		// Reply first so no RTP packet can precede the PLAY response on the wire.
+		if (![self writeString:response client:client]) {
+			return NO;
+		}
+		client.playing = YES;
+		return YES;
 	}
 	if ([method isEqualToString:@"TEARDOWN"]) {
-		[self writeString:[NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nSession: %@\r\n\r\n", cseq, client.session] fd:client.fd];
+		[self writeString:[NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nSession: %@\r\n\r\n", cseq, client.session] client:client];
 		return NO;
 	}
 
-	return [self writeString:[NSString stringWithFormat:@"RTSP/1.0 405 Method Not Allowed\r\nCSeq: %@\r\n\r\n", cseq] fd:client.fd];
+	return [self writeString:[NSString stringWithFormat:@"RTSP/1.0 405 Method Not Allowed\r\nCSeq: %@\r\n\r\n", cseq] client:client];
 }
 
 - (NSString *)header:(NSString *)name lines:(NSArray<NSString *> *)lines {
@@ -252,9 +323,14 @@ static void BSCConfigureClientSocket(int fd) {
 			"a=control:trackID=0\r\n", fmtp];
 }
 
-- (BOOL)writeString:(NSString *)string fd:(int)fd {
+- (BOOL)writeString:(NSString *)string client:(BSCRTSPClient *)client {
 	NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
-	return BSCWriteAll(fd, data.bytes, data.length);
+	__block BOOL ok = NO;
+	dispatch_sync(client.sendQueue, ^{
+		int fd = client.fd;
+		ok = fd >= 0 && !client.closing && BSCWriteAll(fd, data.bytes, data.length);
+	});
+	return ok;
 }
 
 static BOOL BSCWriteAll(int fd, const void *bytes, size_t length) {
@@ -291,21 +367,37 @@ static BOOL BSCWriteAll(int fd, const void *bytes, size_t length) {
 		return;
 	}
 
+	// pts runs on the capture clock (seconds since the phone booted). Times
+	// 90 kHz that passes UINT32_MAX after 13.26 h of phone uptime, and the
+	// double -> uint32_t cast then saturates on ARM: every frame got
+	// 0xFFFFFFFF, so clients saw "No dts" and could not play. Count from the
+	// first frame instead and let the 32-bit value wrap, as RTP expects.
 	uint32_t timestamp = 0;
 	if (CMTIME_IS_NUMERIC(pts)) {
-		timestamp = (uint32_t)(CMTimeGetSeconds(pts) * 90000.0);
+		if (!self.hasBasePTS) {
+			self.basePTS = pts;
+			self.hasBasePTS = YES;
+		}
+		double elapsed = CMTimeGetSeconds(CMTimeSubtract(pts, self.basePTS));
+		if (elapsed < 0) {
+			// The capture clock moved back (capture restarted): rebase.
+			self.basePTS = pts;
+			self.timestampOffset = self.lastTimestamp + (uint32_t)(90000 / MAX(1, self.fps));
+			elapsed = 0;
+		}
+		uint64_t ticks = (uint64_t)llround(elapsed * 90000.0);
+		timestamp = self.timestampOffset + (uint32_t)(ticks & 0xFFFFFFFFull);
+	} else {
+		timestamp = self.lastTimestamp + (uint32_t)(90000 / MAX(1, self.fps));
 	}
-	if (timestamp == 0) {
-		self.fallbackTimestamp += (uint32_t)(90000 / MAX(1, self.fps));
-		timestamp = self.fallbackTimestamp;
-	}
+	self.lastTimestamp = timestamp;
 
 	NSArray<BSCRTSPClient *> *clients = nil;
 	@synchronized (self.clients) {
 		clients = [self.clients copy];
 	}
 	for (BSCRTSPClient *client in clients) {
-		if (!client.playing || client.fd < 0) {
+		if (!client.playing || client.closing || client.fd < 0) {
 			continue;
 		}
 		for (NSUInteger i = 0; i < units.count; i++) {
@@ -365,9 +457,7 @@ static BOOL BSCWriteAll(int fd, const void *bytes, size_t length) {
 	[packet appendBytes:header length:sizeof(header)];
 	[packet appendBytes:payload length:payloadLength];
 
-	if (!BSCWriteAll(client.fd, packet.bytes, packet.length)) {
-		client.playing = NO;
-	}
+	[self enqueueData:packet client:client];
 }
 
 - (void)dealloc {

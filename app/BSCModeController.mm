@@ -209,6 +209,7 @@ static NSString *BSCLocalWiFiAddress(void) {
 	self.lastEncoderRestartAt = [NSDate date];
 	self.lastError = reason;
 	NSLog(@"[SecurityCam] %@", reason);
+	[BSCVideoEncoder recordEvent:[NSString stringWithFormat:@"encoder restart: %@", reason]];
 
 	[self.encoder stop];
 	self.encoder = nil;
@@ -303,6 +304,8 @@ static NSString *BSCLocalWiFiAddress(void) {
 	status[@"bundleIdentifier"] = BSCBundleIdentifier;
 	status[@"uptimeSeconds"] = self.startedAt ? @([[NSDate date] timeIntervalSinceDate:self.startedAt]) : @0;
 	status[@"encodedFrames"] = @(self.encodedFrames);
+	status[@"captureEvents"] = [BSCVideoEncoder recentEvents];
+	status[@"encodeErrors"] = [BSCVideoEncoder encodeErrorSummary];
 	status[@"captureRunning"] = @([self.encoder isCaptureRunning]);
 	status[@"lastCaptureEvent"] = self.encoder.lastCaptureEvent ?: @"";
 	status[@"thermalPaused"] = @(self.thermalPaused);

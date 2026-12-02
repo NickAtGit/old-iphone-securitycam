@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4
+
+- Fixes RTP timestamps freezing at 0xFFFFFFFF once the phone has been up for 13.26 h. The capture clock (seconds since boot) times 90 kHz overflowed uint32 and the cast saturated, so every frame had the same timestamp: Home Assistant logged "No dts in 7 consecutive packets" and Scrypted/HomeKit live view failed until the phone was rebooted. Timestamps now count from the first frame and wrap modulo 2^32.
+
 ## 0.3.2
 
 - Adds a no-idle-sleep power assertion while camera mode is active.

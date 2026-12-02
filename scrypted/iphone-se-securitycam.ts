@@ -1,6 +1,7 @@
 const RTSP_URL = process.env.IPHONE_SECURITYCAM_RTSP_URL || 'rtsp://IPHONE_IP:8554/live';
 const STATUS_URL = process.env.IPHONE_SECURITYCAM_STATUS_URL || 'http://IPHONE_IP:8080/status';
 const SNAPSHOT_URL = process.env.IPHONE_SECURITYCAM_SNAPSHOT_URL || 'http://IPHONE_IP:8080/snapshot.jpg';
+const MODEL = process.env.IPHONE_SECURITYCAM_MODEL || 'iPhone SE';
 const STATUS_POLL_MS = 1500;
 
 device.handleTypes(ScryptedInterface.MotionSensor);
@@ -14,7 +15,7 @@ export default class IPhoneSESecurityCam extends ScryptedDeviceBase {
     super(nativeId);
     this.info = {
       manufacturer: 'Apple',
-      model: 'iPhone SE',
+      model: MODEL,
       firmware: 'Jailbreak SecurityCam 0.3.2',
     };
     this.startStatusPolling();
