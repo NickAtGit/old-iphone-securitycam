@@ -22,6 +22,10 @@ static const NSUInteger kBSCMaxPendingBytes = 1024 * 1024;
 @property (atomic, assign) BOOL closing;
 @property (nonatomic, assign) uint16_t sequence;
 @property (nonatomic, assign) uint32_t ssrc;
+@property (atomic, assign) int videoChannel;
+@property (atomic, assign) int audioChannel; // -1 until the client sets up the audio track
+@property (nonatomic, assign) uint16_t audioSequence;
+@property (nonatomic, assign) uint32_t audioSSRC;
 @property (nonatomic, copy) NSString *session;
 @property (nonatomic, strong) dispatch_queue_t sendQueue;
 @property (nonatomic, assign) NSUInteger pendingBytes;
@@ -42,6 +46,7 @@ static const NSUInteger kBSCMaxPendingBytes = 1024 * 1024;
 @property (nonatomic, assign) BOOL hasBasePTS;
 @property (nonatomic, assign) uint32_t timestampOffset;
 @property (nonatomic, assign) uint32_t lastTimestamp;
+@property (nonatomic, assign) uint32_t audioTimestamp;
 @end
 
 @implementation BSCRTSPServer
@@ -89,6 +94,7 @@ static void BSCConfigureClientSocket(int fd) {
 		_fps = MAX(1, fps);
 		_listenFD = -1;
 		_clients = [NSMutableArray array];
+		_audioTimestamp = arc4random();
 	}
 	return self;
 }
@@ -218,6 +224,10 @@ static void BSCConfigureClientSocket(int fd) {
 		client.session = [NSString stringWithFormat:@"%u", arc4random()];
 		client.sequence = (uint16_t)(arc4random() & 0xffff);
 		client.ssrc = arc4random();
+		client.videoChannel = 0;
+		client.audioChannel = -1;
+		client.audioSequence = (uint16_t)(arc4random() & 0xffff);
+		client.audioSSRC = arc4random();
 		@synchronized (self.clients) {
 			[self.clients addObject:client];
 		}
@@ -237,14 +247,22 @@ static void BSCConfigureClientSocket(int fd) {
 				break;
 			}
 			[buffer appendBytes:chunk length:(NSUInteger)count];
-			NSString *raw = [[NSString alloc] initWithData:buffer encoding:NSUTF8StringEncoding];
-			NSRange end = [raw rangeOfString:@"\r\n\r\n"];
-			if (!raw || end.location == NSNotFound) {
-				continue;
+			// Handle every complete request in the buffer: a client may pipeline
+			// several in one packet.
+			BOOL keepGoing = YES;
+			while (keepGoing) {
+				NSRange end = [buffer rangeOfData:[NSData dataWithBytes:"\r\n\r\n" length:4] options:0 range:NSMakeRange(0, buffer.length)];
+				if (end.location == NSNotFound) {
+					break;
+				}
+				NSUInteger requestLength = end.location + 4;
+				NSString *request = [[NSString alloc] initWithData:[buffer subdataWithRange:NSMakeRange(0, requestLength)] encoding:NSUTF8StringEncoding];
+				[buffer replaceBytesInRange:NSMakeRange(0, requestLength) withBytes:NULL length:0];
+				if (request && ![self handleRequest:request client:client]) {
+					keepGoing = NO;
+				}
 			}
-			NSString *request = [raw substringToIndex:end.location + 4];
-			[buffer replaceBytesInRange:NSMakeRange(0, end.location + 4) withBytes:NULL length:0];
-			if (![self handleRequest:request client:client]) {
+			if (!keepGoing) {
 				break;
 			}
 		}
@@ -272,13 +290,36 @@ static void BSCConfigureClientSocket(int fd) {
 		return [self writeString:response client:client];
 	}
 	if ([method isEqualToString:@"SETUP"]) {
+		NSArray<NSString *> *requestLine = [first componentsSeparatedByString:@" "];
+		NSString *url = requestLine.count > 1 ? requestLine[1] : @"";
+		BOOL audio = [url hasSuffix:@"trackID=1"];
+		if (audio && !self.audioEnabled) {
+			return [self writeString:[NSString stringWithFormat:@"RTSP/1.0 404 Not Found\r\nCSeq: %@\r\n\r\n", cseq] client:client];
+		}
+		// Use the interleaved channels the client asked for, else 0-1 / 2-3.
+		int channel = audio ? 2 : 0;
+		NSString *transport = [self header:@"Transport" lines:lines] ?: @"";
+		NSRange interleaved = [transport rangeOfString:@"interleaved="];
+		if (interleaved.location != NSNotFound) {
+			channel = [[transport substringFromIndex:NSMaxRange(interleaved)] intValue];
+		}
+		if (audio) {
+			client.audioChannel = channel;
+		} else {
+			client.videoChannel = channel;
+		}
 		NSString *response = [NSString stringWithFormat:
-							  @"RTSP/1.0 200 OK\r\nCSeq: %@\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=%08x\r\nSession: %@\r\n\r\n",
-							  cseq, client.ssrc, client.session];
+							  @"RTSP/1.0 200 OK\r\nCSeq: %@\r\nTransport: RTP/AVP/TCP;unicast;interleaved=%d-%d;ssrc=%08x\r\nSession: %@\r\n\r\n",
+							  cseq, channel, channel + 1, audio ? client.audioSSRC : client.ssrc, client.session];
 		return [self writeString:response client:client];
 	}
 	if ([method isEqualToString:@"PLAY"]) {
-		NSString *response = [NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nSession: %@\r\nRTP-Info: url=rtsp://%@:%u/live/trackID=0\r\n\r\n", cseq, client.session, BSCLocalWiFiAddress(), self.port];
+		NSString *base = [NSString stringWithFormat:@"rtsp://%@:%u/live", BSCLocalWiFiAddress(), self.port];
+		NSString *rtpInfo = [NSString stringWithFormat:@"url=%@/trackID=0", base];
+		if (client.audioChannel >= 0) {
+			rtpInfo = [rtpInfo stringByAppendingFormat:@",url=%@/trackID=1", base];
+		}
+		NSString *response = [NSString stringWithFormat:@"RTSP/1.0 200 OK\r\nCSeq: %@\r\nSession: %@\r\nRTP-Info: %@\r\n\r\n", cseq, client.session, rtpInfo];
 		// Reply first so no RTP packet can precede the PLAY response on the wire.
 		if (![self writeString:response client:client]) {
 			return NO;
@@ -311,6 +352,13 @@ static void BSCConfigureClientSocket(int fd) {
 				[self.sps base64EncodedStringWithOptions:0],
 				[self.pps base64EncodedStringWithOptions:0]];
 	}
+	// Audio is G.711 mu-law (static payload type 0): WebRTC plays it as is,
+	// so Home Assistant's live view needs no transcoding.
+	NSString *audio = self.audioEnabled
+		? @"m=audio 0 RTP/AVP/TCP 0\r\n"
+		  "a=rtpmap:0 PCMU/8000\r\n"
+		  "a=control:trackID=1\r\n"
+		: @"";
 	return [NSString stringWithFormat:
 			@"v=0\r\n"
 			"o=- 0 0 IN IP4 0.0.0.0\r\n"
@@ -320,7 +368,8 @@ static void BSCConfigureClientSocket(int fd) {
 			"m=video 0 RTP/AVP/TCP 96\r\n"
 			"a=rtpmap:96 H264/90000\r\n"
 			"%@"
-			"a=control:trackID=0\r\n", fmtp];
+			"a=control:trackID=0\r\n"
+			"%@", fmtp, audio];
 }
 
 - (BOOL)writeString:(NSString *)string client:(BSCRTSPClient *)client {
@@ -416,7 +465,7 @@ static BOOL BSCWriteAll(int fd, const void *bytes, size_t length) {
 
 	const NSUInteger maxPayload = 1200;
 	if (length <= maxPayload) {
-		[self sendRTPPayload:bytes length:length timestamp:timestamp marker:marker client:client];
+		[self sendVideoPayload:bytes length:length timestamp:timestamp marker:marker client:client];
 		return;
 	}
 
@@ -434,25 +483,52 @@ static BOOL BSCWriteAll(int fd, const void *bytes, size_t length) {
 		};
 		NSMutableData *payload = [NSMutableData dataWithBytes:header length:2];
 		[payload appendBytes:bytes + offset length:chunk];
-		[self sendRTPPayload:(const uint8_t *)payload.bytes length:payload.length timestamp:timestamp marker:(marker && end) client:client];
+		[self sendVideoPayload:(const uint8_t *)payload.bytes length:payload.length timestamp:timestamp marker:(marker && end) client:client];
 		offset += chunk;
 	}
 }
 
-- (void)sendRTPPayload:(const uint8_t *)payload length:(NSUInteger)payloadLength timestamp:(uint32_t)timestamp marker:(BOOL)marker client:(BSCRTSPClient *)client {
+- (void)broadcastAudioPCMU:(NSData *)pcmu {
+	if (!pcmu.length) {
+		return;
+	}
+	uint32_t timestamp = self.audioTimestamp;
+	self.audioTimestamp = timestamp + (uint32_t)pcmu.length; // 1 byte per sample at 8 kHz
+
+	NSArray<BSCRTSPClient *> *clients = nil;
+	@synchronized (self.clients) {
+		clients = [self.clients copy];
+	}
+	for (BSCRTSPClient *client in clients) {
+		int channel = client.audioChannel;
+		if (!client.playing || client.closing || client.fd < 0 || channel < 0) {
+			continue;
+		}
+		[self sendRTPPayload:(const uint8_t *)pcmu.bytes length:pcmu.length payloadType:0 timestamp:timestamp
+					  marker:NO sequence:client.audioSequence++ ssrc:client.audioSSRC channel:(uint8_t)channel client:client];
+	}
+}
+
+- (void)sendVideoPayload:(const uint8_t *)payload length:(NSUInteger)payloadLength timestamp:(uint32_t)timestamp marker:(BOOL)marker client:(BSCRTSPClient *)client {
+	[self sendRTPPayload:payload length:payloadLength payloadType:96 timestamp:timestamp
+				  marker:marker sequence:client.sequence++ ssrc:client.ssrc channel:(uint8_t)client.videoChannel client:client];
+}
+
+- (void)sendRTPPayload:(const uint8_t *)payload length:(NSUInteger)payloadLength payloadType:(uint8_t)payloadType timestamp:(uint32_t)timestamp
+				marker:(BOOL)marker sequence:(uint16_t)sequence ssrc:(uint32_t)ssrcValue channel:(uint8_t)channel client:(BSCRTSPClient *)client {
 	uint8_t header[12];
 	memset(header, 0, sizeof(header));
 	header[0] = 0x80;
-	header[1] = (uint8_t)(96 | (marker ? 0x80 : 0x00));
-	uint16_t seq = htons(client.sequence++);
+	header[1] = (uint8_t)(payloadType | (marker ? 0x80 : 0x00));
+	uint16_t seq = htons(sequence);
 	uint32_t ts = htonl(timestamp);
-	uint32_t ssrc = htonl(client.ssrc);
+	uint32_t ssrc = htonl(ssrcValue);
 	memcpy(header + 2, &seq, sizeof(seq));
 	memcpy(header + 4, &ts, sizeof(ts));
 	memcpy(header + 8, &ssrc, sizeof(ssrc));
 
 	uint16_t packetLength = (uint16_t)(sizeof(header) + payloadLength);
-	uint8_t interleaved[4] = {'$', 0, (uint8_t)(packetLength >> 8), (uint8_t)(packetLength & 0xff)};
+	uint8_t interleaved[4] = {'$', channel, (uint8_t)(packetLength >> 8), (uint8_t)(packetLength & 0xff)};
 	NSMutableData *packet = [NSMutableData dataWithBytes:interleaved length:sizeof(interleaved)];
 	[packet appendBytes:header length:sizeof(header)];
 	[packet appendBytes:payload length:payloadLength];

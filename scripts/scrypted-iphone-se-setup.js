@@ -295,7 +295,7 @@ async function configureHomeKitAndHksv(device, report) {
     ['homekit:standalone', true],
     ['homekit:rtpSender', 'FFmpeg'],
     ['homekit:debugMode', []],
-    ['prebuffer:noAudio', true],
+    ['prebuffer:noAudio', false],
     ['prebuffer:enabledStreams', ['RTSP H.264']],
   ];
 

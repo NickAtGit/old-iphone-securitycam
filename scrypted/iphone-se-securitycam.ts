@@ -16,7 +16,7 @@ export default class IPhoneSESecurityCam extends ScryptedDeviceBase {
     this.info = {
       manufacturer: 'Apple',
       model: MODEL,
-      firmware: 'Jailbreak SecurityCam 0.3.2',
+      firmware: 'Jailbreak SecurityCam 0.4.0',
     };
     this.startStatusPolling();
   }
@@ -89,7 +89,9 @@ export default class IPhoneSESecurityCam extends ScryptedDeviceBase {
         video: {
           codec: 'h264',
         },
-        audio: null,
+        audio: {
+          codec: 'pcm_mulaw',
+        },
       },
     ];
   }
@@ -112,7 +114,9 @@ export default class IPhoneSESecurityCam extends ScryptedDeviceBase {
         video: {
           codec: 'h264',
         },
-        audio: null,
+        audio: {
+          codec: 'pcm_mulaw',
+        },
       },
     });
   }
